@@ -1,33 +1,51 @@
-from contextlib import asynccontextmanager
-from fastapi import Depends, FastAPI
-from sqlmodel import Session, select
+from fastapi import FastAPI, Depends, HTTPException, status
+from pydantic import BaseModel
+import psycopg
+from auth import hash_password, verify_password, create_access_token, get_current_user, DATABASE_URL
 
-from database import create_db_and_tables, get_session
-from models import Expense
+app = FastAPI(title="Expense tracker")
 
+class SignupIn(BaseModel):
+    email: str
+    username: str
+    password: str
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    create_db_and_tables()  # runs once when the server starts
-    yield
+class LoginIn(BaseModel):
+    email: str
+    password: str
 
+@app.post("/signup")
+def signup(user: SignupIn):
+    conn = psycopg.connect(DATABASE_URL)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE email = %s OR username = %s", (user.email, user.username))
+            if cur.fetchone():
+                raise HTTPException(status_code=400, detail="Email or username already exists")
+            cur.execute(
+                "INSERT INTO users (email, username, hashed_password) VALUES (%s, %s, %s) RETURNING id, email, username",
+                (user.email, user.username, hash_password(user.password)),
+            )
+            row = cur.fetchone()
+            conn.commit()
+    finally:
+        conn.close()
+    return {"id": row[0], "email": row[1], "username": row[2], "message": "User created"}
 
-app = FastAPI(lifespan=lifespan)
+@app.post("/login")
+def login(user: LoginIn):
+    conn = psycopg.connect(DATABASE_URL)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, email, username, hashed_password FROM users WHERE email = %s", (user.email,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row or not verify_password(user.password, row[3]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = create_access_token(subject=row[1])
+    return {"access_token": token, "token_type": "bearer"}
 
-
-@app.get("/")
-def home():
-    return {"message": "Expense tracker is alive"}
-
-
-@app.post("/expenses", response_model=Expense)
-def add_expense(expense: Expense, session: Session = Depends(get_session)):
-    session.add(expense)
-    session.commit()
-    session.refresh(expense)
-    return expense
-
-
-@app.get("/expenses")
-def list_expenses(session: Session = Depends(get_session)):
-    return session.exec(select(Expense)).all()
+@app.get("/users/me")
+def read_current_user(current_user: dict = Depends(get_current_user)):
+    return current_user
